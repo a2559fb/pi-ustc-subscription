@@ -14,7 +14,7 @@ import { parsePublicCatalog, buildUstcModels } from "../src/catalog.ts";
 const keyInfoDoc = {
   key: "hash",
   info: {
-    key_alias: "PB00000000_00000000",
+    key_alias: "demo_alias",
     status: "active",
     rpm_limit: 20,
     max_parallel_requests: 20,
@@ -107,7 +107,7 @@ test("mergeQuotaSnapshot prefers live key windows and adds account 24h", () => {
   assert.deepEqual(snapshot.windows.map((w) => w.id), ["3h", "12h", "24h"]);
   assert.equal(snapshot.windows[0]!.used, 2.5011);
   assert.equal(snapshot.windows[2]!.label, "用户共享");
-  assert.equal(snapshot.accountLabel, "PB00000000_00000000");
+  assert.equal(snapshot.accountLabel, "demo_alias");
 });
 
 test("quota display uses percentages only, never currency symbols", () => {

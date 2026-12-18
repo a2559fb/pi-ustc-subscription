@@ -72,7 +72,7 @@ async function startMockIdp() {
         sendJson(401, { error: "invalid_token" });
         return;
       }
-      sendJson(200, { sub: state.userinfoSub, name: "测试用户", email: "test@mail.ustc.edu.cn" });
+      sendJson(200, { sub: state.userinfoSub, name: "测试用户", email: "test@example.com" });
       return;
     }
     if (request.method === "POST" && url.pathname === "/oidc/device_authorization") {

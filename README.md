@@ -21,15 +21,18 @@
 
 ## 安装
 
-本地包（推荐先用 `-e` 试一次）：
+本地包（在本仓库目录内执行；推荐先用 `-e` 试一次）：
 
 ```bash
 # 仅当前启动加载
-pi -e /home/tzx/Documents/GitHub/pi-ustc-subscription
+pi -e .
 
 # 安装到用户配置（会写入 ~/.pi/agent/settings.json 的 packages）
-pi install /home/tzx/Documents/GitHub/pi-ustc-subscription
+pi install .
 ```
+
+如果在上一级目录（包含 `pi-ustc-subscription/` 的目录）执行，对应命令为
+`pi -e ./pi-ustc-subscription` / `pi install ./pi-ustc-subscription`。
 
 重启 Pi 后：
 
@@ -80,7 +83,7 @@ Access token 过期前 Pi 会自动刷新；刷新时复用有效 access token �
 
 ```bash
 export USTC_API_KEY='sk-...'          # 或 USTC_LLM_API_KEY
-pi -e /home/tzx/Documents/GitHub/pi-ustc-subscription
+pi -e .
 ```
 
 ## 额度显示（仅百分比）
@@ -104,7 +107,7 @@ USTC 剩 3h 92% · 12h 96% · 24h 95% ↻1h 37m
 
 ```text
 中国科大词元计划 · 额度
-方式: 统一身份认证 · 数据源: usage + /key/info · 账号: 张三 · RPM: 20 · 并发: 20
+方式: 统一身份认证 · 数据源: usage + /key/info · 账号: demo_user · RPM: 20 · 并发: 20
 快照更新: 2026-12-18 21:39:30（北京时间） · 预算作用域: user
 
 窗口  范围      已用%  剩余%  重置时间(北京)  倒计时
@@ -209,7 +212,7 @@ test/                  node --test 单元测试（mock OIDC IdP + quota 解析 +
 ## 测试
 
 ```bash
-cd /home/tzx/Documents/GitHub/pi-ustc-subscription
+# 在仓库根目录执行
 npm test
 ```
 
