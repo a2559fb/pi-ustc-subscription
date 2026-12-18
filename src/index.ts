@@ -1,0 +1,537 @@
+/**
+ * 中国科大词元计划（USTC TokenWorks）Pi 订阅扩展。
+ *
+ * - /login ustc：支持“统一身份认证”（浏览器自动回调 / 设备码）自动换取模型网关凭据与模型目录；
+ *   也可手动填写模型平台 API Key（回退方案）。
+ * - 模型价格：使用模型厂商第一方 API 公开价目（USD/百万 Token，见 first-party-prices.ts）；
+ *   中科大官方目录只用于模型 ID / 显示名 / 上下文等元数据（平台内部计费系数不作为真实货币）。
+ * - 额度：通过 /ai/api/v1/usage（统一认证）和 /key/info（API Key）读取中科大返回的用量，
+ *   在页脚按百分比显示剩余额度与最近重置倒计时，/ustc-quota 查看详细窗口。
+ */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { Model } from "@earendil-works/pi-ai";
+import { createProvider, openAICompletionsApi } from "@earendil-works/pi-ai/compat";
+import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import {
+  buildUstcModels,
+  fetchGatewayModels,
+  fetchPublicCatalog,
+  USTC_API_BASE,
+  USTC_PROVIDER_ID,
+  type CatalogEntry,
+  type GatewayModelInfo,
+} from "./catalog.ts";
+import { OFFICIAL_CATALOG_SNAPSHOT } from "./catalog-snapshot.ts";
+import { firstPartyPriceFor, type QuotaCoefficients } from "./first-party-prices.ts";
+import {
+  createUstcOAuth,
+  fetchOfficialUsage,
+  type UstcOAuthCredential,
+} from "./oauth.ts";
+import {
+  fetchKeyInfo,
+  formatQuotaPanel,
+  formatQuotaStatus,
+  formatQuotaSummary,
+  mergeQuotaSnapshot,
+  parseUsageDocument,
+  type KeyInfoParsed,
+  type QuotaModelLike,
+  type QuotaSnapshot,
+  type UsageParsed,
+} from "./quota.ts";
+
+const STATUS_KEY = "ustc.quota";
+const REFRESH_INTERVAL_MS = 60_000;
+
+type UstcModel = Model<"openai-completions">;
+
+function readStoredUstcOAuth(): UstcOAuthCredential | undefined {
+  try {
+    const path = join(getAgentDir(), "auth.json");
+    const document = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    const credential = document[USTC_PROVIDER_ID];
+    if (
+      credential &&
+      typeof credential === "object" &&
+      (credential as Record<string, unknown>).type === "oauth" &&
+      typeof (credential as Record<string, unknown>).access === "string"
+    ) {
+      return credential as UstcOAuthCredential;
+    }
+  } catch {
+    /* auth.json 不存在/正在写入/无权限：按未登录处理 */
+  }
+  return undefined;
+}
+
+function credentialModelIds(credential: unknown): Set<string> | undefined {
+  if (!credential || typeof credential !== "object") return undefined;
+  const ids = (credential as Record<string, unknown>).availableModelIds;
+  if (!Array.isArray(ids)) return undefined;
+  const strings = ids.filter((id): id is string => typeof id === "string" && id.trim() !== "");
+  return strings.length > 0 ? new Set(strings) : undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
+  // ---------------------------------------------------------------------------
+  // 模型目录 / 价格
+  // ---------------------------------------------------------------------------
+  let lastAuthorizedIds: Set<string> | undefined;
+  let currentModels: UstcModel[] = buildUstcModels({
+    snapshot: OFFICIAL_CATALOG_SNAPSHOT,
+    baseUrl: USTC_API_BASE,
+  });
+  let quotaCoefficientsById = new Map<string, QuotaCoefficients>();
+
+  function rememberQuotaCoefficients(publicEntries?: CatalogEntry[] | null): void {
+    const map = new Map<string, QuotaCoefficients>();
+    const put = (entry: CatalogEntry) => {
+      if (!entry.litellm_model_name) return;
+      map.set(entry.litellm_model_name, {
+        input: entry.quota_input,
+        output: entry.quota_output,
+        cacheRead: entry.quota_cache_read,
+        cacheWrite: entry.quota_cache_write,
+      });
+    };
+    for (const entry of OFFICIAL_CATALOG_SNAPSHOT) put(entry);
+    for (const entry of publicEntries ?? []) put(entry);
+    quotaCoefficientsById = map;
+  }
+  rememberQuotaCoefficients();
+
+  const oauth = createUstcOAuth();
+
+  const apiKeyAuth = {
+    name: "中国科大模型平台 API Key",
+    async login(interaction: {
+      signal: AbortSignal;
+      prompt(prompt: {
+        type: "text" | "secret" | "select" | "manual_code";
+        message: string;
+        placeholder?: string;
+      }): Promise<string>;
+      notify(event: unknown): void;
+    }): Promise<{ type: "api_key"; key: string; availableModelIds?: string[] }> {
+      const input = await interaction.prompt({
+        type: "secret",
+        message: "粘贴中国科大模型平台 API Key（sk-...）：",
+        placeholder: "sk-...",
+      });
+      const key = input.trim();
+      if (key === "" || /\s/u.test(key)) throw new Error("API Key 不能为空且不能包含空白字符");
+      interaction.signal.throwIfAborted();
+      let availableModelIds: string[] | undefined;
+      try {
+        const result = await fetchGatewayModels(key, USTC_API_BASE, interaction.signal);
+        availableModelIds = [...result.ids];
+      } catch (error) {
+        const message = errorMessage(error);
+        if (message.includes("HTTP 401") || message.includes("HTTP 403")) {
+          throw new Error("API Key 无效、已过期或已被禁用");
+        }
+        // 其他情况（例如临时超出额度返回 422、网络波动）仍保存 Key，稍后刷新模型目录。
+      }
+      return {
+        type: "api_key",
+        key,
+        ...(availableModelIds && availableModelIds.length > 0 ? { availableModelIds } : {}),
+      };
+    },
+    async resolve({
+      ctx,
+      credential,
+      signal,
+    }: {
+      ctx: { env(name: string): Promise<string | undefined> };
+      credential?: { key?: string } | undefined;
+      signal: AbortSignal;
+    }) {
+      signal.throwIfAborted();
+      if (credential?.key) {
+        return { auth: { apiKey: credential.key }, source: "stored API key" };
+      }
+      for (const envName of ["USTC_API_KEY", "USTC_LLM_API_KEY"]) {
+        const value = await ctx.env(envName);
+        signal.throwIfAborted();
+        if (value && value.trim() !== "") {
+          return { auth: { apiKey: value.trim() }, source: envName };
+        }
+      }
+      return undefined;
+    },
+  };
+
+  async function fetchCatalogForContext(
+    context: {
+      credential?: unknown;
+      signal: AbortSignal;
+      allowNetwork: boolean;
+    },
+  ): Promise<{ models: UstcModel[]; authorizedIds?: Set<string> }> {
+    const signal = context.signal;
+    const credential = context.credential as
+      | (UstcOAuthCredential & { key?: string })
+      | { type?: string; key?: string; availableModelIds?: string[] }
+      | undefined;
+
+    let publicEntries: CatalogEntry[] | null = null;
+    let publicError: unknown;
+    try {
+      publicEntries = await fetchPublicCatalog(signal);
+    } catch (error) {
+      publicError = error;
+    }
+
+    let gatewayModels: GatewayModelInfo[] | null = null;
+    let gatewayIds: Set<string> | undefined;
+    let gatewayError: unknown;
+    try {
+      if (credential && credential.type === "oauth") {
+        const gateway = await oauth.resolveGateway(credential as UstcOAuthCredential, signal);
+        const result = await fetchGatewayModels(gateway.apiKey, gateway.baseUrl, signal);
+        gatewayModels = result.models;
+        gatewayIds = result.ids;
+      } else if (credential && typeof credential.key === "string" && credential.key.trim() !== "") {
+        const result = await fetchGatewayModels(credential.key.trim(), USTC_API_BASE, signal);
+        gatewayModels = result.models;
+        gatewayIds = result.ids;
+      }
+    } catch (error) {
+      gatewayError = error;
+    }
+
+    if (!publicEntries && !gatewayModels) {
+      throw new Error(
+        `刷新中国科大模型目录失败：${errorMessage(publicError ?? gatewayError ?? "未知错误")}`,
+      );
+    }
+
+    rememberQuotaCoefficients(publicEntries);
+
+    const credentialIds = credentialModelIds(credential);
+    const authorizedIds = gatewayIds ?? credentialIds ?? lastAuthorizedIds;
+    const nextModels = buildUstcModels({
+      snapshot: OFFICIAL_CATALOG_SNAPSHOT,
+      publicEntries,
+      gatewayModels,
+      authorizedIds: authorizedIds && authorizedIds.size > 0 ? authorizedIds : lastAuthorizedIds,
+      baseUrl: USTC_API_BASE,
+    });
+    return { models: nextModels, authorizedIds };
+  }
+
+  function filterModels(models: readonly UstcModel[], credential: unknown): readonly UstcModel[] {
+    const ids = credentialModelIds(credential) ?? lastAuthorizedIds;
+    if (!ids || ids.size === 0) return models;
+    const filtered = models.filter((model) => ids.has(model.id));
+    return filtered.length > 0 ? filtered : models;
+  }
+
+  const coreProvider = createProvider({
+    id: USTC_PROVIDER_ID,
+    name: "中国科大词元计划",
+    baseUrl: USTC_API_BASE,
+    auth: {
+      oauth,
+      apiKey: apiKeyAuth as never,
+    },
+    models: currentModels,
+    filterModels,
+    api: openAICompletionsApi(),
+  });
+
+  // 自定义 refreshModels：只更新内存中的目录/第一方价格，不把模型价格持久化到 models-store，
+  // 这样价格表升级或切换第一方价目后不会恢复旧缓存价格（旧版曾把平台自定义代币系数当价格持久化）。
+  const provider = {
+    ...coreProvider,
+    getModels: () => currentModels,
+    getAllModels: () => currentModels,
+    filterModels: (models: readonly UstcModel[], credential: unknown) => filterModels(models, credential),
+    refreshModels: async (context: {
+      credential?: unknown;
+      signal: AbortSignal;
+      allowNetwork: boolean;
+      publish(publication: { update?: () => void; persist?: unknown }): Promise<boolean>;
+    }) => {
+      if (!context.allowNetwork || context.signal.aborted) return;
+      const { models: nextModels, authorizedIds } = await fetchCatalogForContext(context);
+      if (context.signal.aborted) return;
+      await context.publish({
+        update: () => {
+          currentModels = nextModels;
+          if (authorizedIds && authorizedIds.size > 0) lastAuthorizedIds = authorizedIds;
+        },
+      });
+    },
+  };
+
+  pi.registerProvider(provider);
+
+  // ---------------------------------------------------------------------------
+  // 额度查询与页脚 / 命令
+  // ---------------------------------------------------------------------------
+  let statusCtx: ExtensionContext | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let snapshot: QuotaSnapshot | undefined;
+  let lastQuotaError: string | undefined;
+  let pendingQuota: Promise<void> | undefined;
+
+  interface QuotaAuth {
+    apiKey?: string;
+    baseUrl: string;
+    oauthCredential?: UstcOAuthCredential;
+    authError?: unknown;
+  }
+
+  async function resolveQuotaAuth(ctx: ExtensionContext): Promise<QuotaAuth> {
+    let resolvedApiKey: string | undefined;
+    let resolvedBaseUrl = USTC_API_BASE;
+    let authError: unknown;
+    try {
+      const auth = await ctx.modelRegistry.getProviderAuth(USTC_PROVIDER_ID);
+      if (auth?.auth.apiKey) resolvedApiKey = auth.auth.apiKey;
+      if (auth?.auth.baseUrl) resolvedBaseUrl = auth.auth.baseUrl;
+    } catch (error) {
+      authError = error;
+    }
+    // getProviderAuth 会在 OAuth 过期前 5 分钟刷新并持久化，随后重新读取最新凭据。
+    const oauthCredential = readStoredUstcOAuth();
+    if (!resolvedApiKey && oauthCredential?.gatewayApiKey) {
+      resolvedApiKey = oauthCredential.gatewayApiKey;
+      resolvedBaseUrl = oauthCredential.gatewayBaseUrl ?? resolvedBaseUrl;
+    }
+    if (!resolvedApiKey) {
+      const envKey = process.env.USTC_API_KEY || process.env.USTC_LLM_API_KEY;
+      if (envKey && envKey.trim() !== "") resolvedApiKey = envKey.trim();
+    }
+    return { apiKey: resolvedApiKey, baseUrl: resolvedBaseUrl, oauthCredential, authError };
+  }
+
+  function updateStatus(ctx: ExtensionContext): void {
+    if (!ctx.hasUI) return;
+    const activeProvider = ctx.model?.provider;
+    if (activeProvider !== USTC_PROVIDER_ID) {
+      ctx.ui.setStatus(STATUS_KEY, undefined);
+      return;
+    }
+    if (snapshot) {
+      ctx.ui.setStatus(STATUS_KEY, formatQuotaStatus(snapshot, ctx.ui.theme));
+      return;
+    }
+    if (lastQuotaError) {
+      ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("warning", "USTC 额度获取失败"));
+      return;
+    }
+    ctx.ui.setStatus(STATUS_KEY, undefined);
+  }
+
+  async function doRefreshQuota(ctx: ExtensionContext): Promise<void> {
+    const auth = await resolveQuotaAuth(ctx);
+    if (!auth.apiKey && !auth.oauthCredential?.access) {
+      throw new Error(
+        auth.authError
+          ? `无法解析科大凭据：${errorMessage(auth.authError)}`
+          : "尚未登录中国科大词元计划。请运行 /login ustc（统一身份认证或 API Key）。",
+      );
+    }
+    const [keyInfoResult, usageResult] = await Promise.allSettled([
+      auth.apiKey
+        ? fetchKeyInfo(auth.apiKey, auth.baseUrl)
+        : Promise.reject(new Error("没有可用的网关 API Key")),
+      auth.oauthCredential?.access
+        ? fetchOfficialUsage(auth.oauthCredential.access)
+        : Promise.reject(new Error("没有统一认证 access token")),
+    ]);
+
+    const keyInfo: KeyInfoParsed | null =
+      keyInfoResult.status === "fulfilled" ? keyInfoResult.value : null;
+    const usageDoc: unknown = usageResult.status === "fulfilled" ? usageResult.value : null;
+    const usage: UsageParsed | null = usageDoc ? parseUsageDocument(usageDoc) : null;
+
+    const keyError = keyInfoResult.status === "rejected" ? errorMessage(keyInfoResult.reason) : null;
+    const usageError = usageResult.status === "rejected" ? errorMessage(usageResult.reason) : null;
+
+    if (!keyInfo && !usage) {
+      throw new Error(
+        [keyError, usageError].filter((message): message is string => Boolean(message)).join("；") ||
+          "额度接口不可用",
+      );
+    }
+
+    const merged = mergeQuotaSnapshot({
+      mode: auth.oauthCredential ? "oauth" : "apikey",
+      keyInfo,
+      usage,
+      fetchedAt: Date.now(),
+      accountLabel: auth.oauthCredential?.label ?? keyInfo?.alias ?? null,
+    });
+    if (merged.windows.length === 0) {
+      const details = [keyError, usageError].filter(Boolean).join("；");
+      throw new Error(details || "上游没有返回可用的额度窗口（可能快照未就绪或接口字段变化）");
+    }
+    snapshot = merged;
+    lastQuotaError = undefined;
+  }
+
+  async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void> {
+    if (pendingQuota && !force) return pendingQuota;
+    let run: Promise<void>;
+    run = doRefreshQuota(ctx)
+      .catch((error) => {
+        const message = errorMessage(error);
+        lastQuotaError = message;
+        if (snapshot) {
+          snapshot = { ...snapshot, stale: true, error: message };
+        }
+      })
+      .finally(() => {
+        if (pendingQuota === run) pendingQuota = undefined;
+        if (statusCtx === ctx) {
+          try {
+            updateStatus(ctx);
+          } catch {
+            /* ctx 在会话结束时可能已失效 */
+          }
+        }
+      });
+    pendingQuota = run;
+    return run;
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    statusCtx = ctx;
+    updateStatus(ctx);
+    if (!ctx.hasUI) return;
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => {
+      if (!statusCtx) return;
+      if (statusCtx.model?.provider !== USTC_PROVIDER_ID) return;
+      void refreshQuota(statusCtx);
+    }, REFRESH_INTERVAL_MS);
+    timer.unref?.();
+    if (ctx.model?.provider === USTC_PROVIDER_ID) {
+      void refreshQuota(ctx);
+    }
+  });
+
+  pi.on("model_select", (_event, ctx) => {
+    statusCtx = ctx;
+    updateStatus(ctx);
+    if (ctx.hasUI && ctx.model?.provider === USTC_PROVIDER_ID) {
+      void refreshQuota(ctx, true);
+    } else if (!ctx.hasUI && ctx.model?.provider !== USTC_PROVIDER_ID) {
+      pendingQuota = undefined;
+    }
+  });
+
+  pi.on("agent_settled", (_event, ctx) => {
+    if (!ctx.hasUI) return;
+    if (ctx.model?.provider !== USTC_PROVIDER_ID) return;
+    statusCtx = ctx;
+    void refreshQuota(ctx);
+  });
+
+  pi.on("session_shutdown", () => {
+    if (timer) clearInterval(timer);
+    timer = undefined;
+    statusCtx = undefined;
+    pendingQuota = undefined;
+    snapshot = undefined;
+    lastQuotaError = undefined;
+  });
+
+  function plainModel(model: Model<"openai-completions"> | undefined): QuotaModelLike | undefined {
+    if (!model) return undefined;
+    const price = firstPartyPriceFor(model.id, model.name, quotaCoefficientsById.get(model.id));
+    return {
+      id: model.id,
+      name: model.name,
+      cost: {
+        input: price.input,
+        output: price.output,
+        cacheRead: price.cacheRead,
+        cacheWrite: price.cacheWrite,
+      },
+      priceReference: price.reference,
+      priceEstimated: price.estimated === true,
+    };
+  }
+
+  pi.registerCommand("ustc-quota", {
+    description: "查询中国科大词元计划额度、重置时间与当前模型 token 折算",
+    handler: async (_args, ctx: ExtensionCommandContext) => {
+      if (ctx.mode === "json") {
+        process.stderr.write("pi-ustc-subscription: /ustc-quota is not supported in JSON mode.\n");
+        return;
+      }
+      statusCtx = ctx;
+      await refreshQuota(ctx, true);
+      if (!snapshot || snapshot.windows.length === 0) {
+        const message = lastQuotaError ?? "未能获取中国科大词元额度";
+        if (ctx.mode === "print") process.stderr.write(`${message}\n`);
+        else ctx.ui.notify(message, "error");
+        return;
+      }
+      const activeModel = ctx.model?.provider === USTC_PROVIDER_ID ? ctx.model : undefined;
+      const quotaModel = plainModel(activeModel);
+
+      if (ctx.mode === "tui") {
+        await ctx.ui.custom<void>(
+          (tui, theme, keybindings, done) => {
+            let lines = formatQuotaPanel(snapshot!, quotaModel, { theme });
+            let hint = theme.fg("dim", "r 刷新 · Esc/q 关闭");
+            let busy = false;
+            const setLines = () => {
+              lines = formatQuotaPanel(snapshot!, quotaModel, { theme });
+              hint = theme.fg("dim", "r 刷新 · Esc/q 关闭");
+            };
+            return {
+              render(width: number): string[] {
+                return [...lines, "", hint].map((line) => truncateToWidth(line, width, "…"));
+              },
+              handleInput(data: string) {
+                if (keybindings.matches(data, "tui.select.cancel") || data === "q") {
+                  done();
+                  return;
+                }
+                if (data === "r" && !busy) {
+                  busy = true;
+                  hint = theme.fg("dim", "正在刷新额度…");
+                  tui.requestRender();
+                  void refreshQuota(ctx, true).then(() => {
+                    busy = false;
+                    if (snapshot && snapshot.windows.length > 0) {
+                      setLines();
+                    } else {
+                      lines = [theme.fg("error", lastQuotaError ?? "未能获取额度")];
+                      hint = theme.fg("dim", "Esc/q 关闭");
+                    }
+                    tui.requestRender();
+                  });
+                }
+              },
+              invalidate() {},
+            };
+          },
+          { overlay: true },
+        );
+        return;
+      }
+
+      if (ctx.mode === "print") {
+        process.stdout.write(`${formatQuotaPanel(snapshot, quotaModel).join("\n")}\n`);
+        return;
+      }
+      ctx.ui.notify(formatQuotaSummary(snapshot), "info");
+    },
+  });
+}

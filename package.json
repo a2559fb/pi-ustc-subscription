@@ -1,0 +1,20 @@
+{
+  "name": "pi-ustc-subscription",
+  "version": "0.1.0",
+  "private": true,
+  "description": "中国科大词元计划订阅 provider：统一身份认证登录、官方模型价格、额度与重置时间显示",
+  "type": "module",
+  "keywords": ["pi-package", "pi-extension", "ustc", "tokenworks"],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "update-catalog": "node scripts/update-catalog.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
