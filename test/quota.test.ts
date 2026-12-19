@@ -6,6 +6,7 @@ import {
   formatQuotaSummary,
   mergeQuotaSnapshot,
   parseKeyInfoDocument,
+  parseQuotaStatusStyle,
   parseUsageDocument,
   snapshotSeverity,
 } from "../src/quota.ts";
@@ -114,12 +115,19 @@ test("quota display uses percentages only, never currency symbols", () => {
   const keyInfo = parseKeyInfoDocument(keyInfoDoc);
   const usage = parseUsageDocument(usageDoc);
   const snapshot = mergeQuotaSnapshot({ mode: "oauth", keyInfo, usage, fetchedAt: 1_000, accountLabel: "测试用户" });
-  const status = formatQuotaStatus(snapshot, { fg: (_color, text) => text })!;
-  assert.match(status, /USTC 剩/);
-  assert.match(status, /3h 92%/);
-  assert.match(status, /12h 96%/);
-  assert.match(status, /24h 95%/);
-  assert.match(status, /↻/);
+  const style = parseQuotaStatusStyle({
+    windows: ["fiveHour", "weekly"],
+    display: { format: "{remaining}%/{label} · {reset}", separator: " | ", resetFormat: "compact" },
+  });
+  const status = formatQuotaStatus(
+    snapshot,
+    { fg: (_color, text) => text },
+    style,
+    Date.parse("2026-12-18T13:40:00Z"),
+  )!;
+  assert.equal(status, "92%/3h · 2h20m | 96%/12h · 2h20m | 94%/24h · 2h20m");
+  assert.ok(!status.includes("USTC 剩"));
+  assert.ok(!status.includes("↻"));
   assert.ok(!status.includes("¥"));
   assert.ok(!status.includes("$"));
 
@@ -166,6 +174,77 @@ test("severity thresholds use remaining percentage", () => {
   assert.equal(snapshotSeverity(make(11)), "warning");
   assert.equal(snapshotSeverity(make(10)), "error");
   assert.equal(snapshotSeverity(make(0)), "error");
+});
+
+test("quota status style follows pi-usage config and per-window colors", () => {
+  const style = parseQuotaStatusStyle({
+    windows: ["fiveHour", "weekly"],
+    display: {
+      status: true,
+      format: "{remaining}%/{label} · {reset}",
+      separator: " | ",
+      resetFormat: "compact",
+    },
+    providers: {
+      ustc: {
+        windows: ["24h", "3h"],
+        display: { format: "{percent}% used/{label} ({stale}) {reset}" },
+      },
+    },
+  });
+  assert.equal(style.enabled, true);
+  assert.deepEqual(style.windows, ["24h", "3h"]);
+  assert.equal(style.format, "{percent}% used/{label} ({stale}) {reset}");
+  assert.equal(style.separator, " | ");
+
+  const snapshot = {
+    mode: "apikey" as const,
+    source: "key-info" as const,
+    fetchedAt: 0,
+    stale: true,
+    windows: [
+      { id: "3h", scope: "key", label: "Key", used: 50, limit: 100, remaining: 50, resetAt: "2026-12-19T00:00:00+08:00" },
+      { id: "24h", scope: "user", label: "用户共享", used: 80, limit: 100, remaining: 20, resetAt: "2026-12-19T00:00:00+08:00" },
+    ],
+  };
+  const colors: string[] = [];
+  const status = formatQuotaStatus(
+    snapshot,
+    { fg: (color, text) => { colors.push(color); return `[${color}]${text}`; } },
+    style,
+    Date.parse("2026-12-18T13:40:00Z"),
+  )!;
+  assert.equal(status, "[warning]80% used/24h ((stale)) 2h20m | [dim]50% used/3h ((stale)) 2h20m");
+  assert.deepEqual(colors, ["warning", "dim"]);
+
+  const disabled = parseQuotaStatusStyle({ display: { status: false } });
+  assert.equal(formatQuotaStatus(snapshot, undefined, disabled), undefined);
+
+  const providerFiltered = parseQuotaStatusStyle({ providers: { ustc: { windows: ["12h"] } } });
+  assert.equal(formatQuotaStatus(snapshot, undefined, providerFiltered), undefined);
+});
+
+test("quota status colors match pi-usage used-percent thresholds", () => {
+  const style = parseQuotaStatusStyle({});
+  assert.deepEqual(style.colors, {
+    normal: "dim",
+    warning: { at: 80, color: "warning" },
+    critical: { at: 90, color: "error" },
+  });
+  const snapshot = {
+    mode: "apikey" as const,
+    source: "key-info" as const,
+    fetchedAt: 0,
+    windows: [
+      { id: "3h", scope: "key", label: "Key", used: 79, limit: 100, remaining: 21, resetAt: null },
+      { id: "12h", scope: "key", label: "Key", used: 80, limit: 100, remaining: 20, resetAt: null },
+      { id: "24h", scope: "user", label: "用户共享", used: 90, limit: 100, remaining: 10, resetAt: null },
+    ],
+  };
+  const colors: string[] = [];
+  const status = formatQuotaStatus(snapshot, { fg: (color, text) => { colors.push(color); return text; } }, style)!;
+  assert.equal(status, "79%/3h 80%/12h 90%/24h");
+  assert.deepEqual(colors, ["dim", "warning", "error"]);
 });
 
 test("API Key mode panel explains missing 24h window", () => {

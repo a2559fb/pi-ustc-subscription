@@ -65,6 +65,47 @@ export interface ThemeLike {
   bold?(text: string): string;
 }
 
+export type QuotaResetFormat = "compact" | "clock" | "both";
+
+export interface QuotaThresholdColor {
+  at: number;
+  color: string;
+}
+
+export interface QuotaStatusColors {
+  normal: string;
+  warning: QuotaThresholdColor;
+  critical: QuotaThresholdColor;
+}
+
+/** 页脚状态栏样式，字段与 pi-usage 的 usage.json display 配置兼容。 */
+export interface QuotaStatusStyle {
+  enabled: boolean;
+  /** 可选：只在 providers.ustc.windows 中显式配置时使用（USTC 窗口 ID 为 3h/12h/24h）。 */
+  windows?: readonly string[];
+  format: string;
+  separator: string;
+  resetFormat: QuotaResetFormat;
+  staleMarker: string | false;
+  colors: false | QuotaStatusColors;
+}
+
+const DEFAULT_QUOTA_STATUS_COLORS: QuotaStatusColors = {
+  normal: "dim",
+  warning: { at: 80, color: "warning" },
+  critical: { at: 90, color: "error" },
+};
+
+/** 与 pi-usage 默认值一致；实际运行时优先读取本机 usage.json 的 display 配置。 */
+export const DEFAULT_QUOTA_STATUS_STYLE: QuotaStatusStyle = {
+  enabled: true,
+  format: "{percent}%/{label} ↺{reset}",
+  separator: " ",
+  resetFormat: "compact",
+  staleMarker: "(stale)",
+  colors: DEFAULT_QUOTA_STATUS_COLORS,
+};
+
 export interface QuotaModelLike {
   id: string;
   name?: string;
@@ -482,8 +523,153 @@ function worstWindowById(windows: QuotaWindow[]): QuotaWindow[] {
   });
 }
 
-/** 页脚状态栏紧凑文本：各窗口剩余百分比 + 最近一次重置倒计时。 */
-export function formatQuotaStatus(snapshot: QuotaSnapshot | undefined, theme?: ThemeLike): string | undefined {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function readNonEmptyText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+function readResetFormat(value: unknown): QuotaResetFormat | undefined {
+  return value === "compact" || value === "clock" || value === "both" ? value : undefined;
+}
+
+function readThresholdColor(value: unknown, fallback: QuotaThresholdColor): QuotaThresholdColor {
+  const source = isRecord(value) ? value : {};
+  const rawAt = source.at;
+  const at =
+    typeof rawAt === "number" && Number.isFinite(rawAt) && rawAt >= 0 && rawAt <= 100 ? rawAt : fallback.at;
+  const color = readNonEmptyText(source.color) ?? fallback.color;
+  return { at, color };
+}
+
+function applyDisplayOverrides(style: QuotaStatusStyle, source: Record<string, unknown>): QuotaStatusStyle {
+  const next: QuotaStatusStyle = { ...style };
+  const format = readNonEmptyText(source.format);
+  if (format !== undefined) next.format = format;
+  if (typeof source.separator === "string") next.separator = source.separator;
+  const resetFormat = readResetFormat(source.resetFormat);
+  if (resetFormat !== undefined) next.resetFormat = resetFormat;
+  if (source.staleMarker === false) next.staleMarker = false;
+  else {
+    const marker = readNonEmptyText(source.staleMarker);
+    if (marker !== undefined) next.staleMarker = marker;
+  }
+  if (source.colors === false) next.colors = false;
+  else if (isRecord(source.colors)) {
+    const base = next.colors === false ? DEFAULT_QUOTA_STATUS_COLORS : next.colors;
+    const normal = readNonEmptyText(source.colors.normal) ?? base.normal;
+    next.colors = {
+      normal,
+      warning: readThresholdColor(source.colors.warning, base.warning),
+      critical: readThresholdColor(source.colors.critical, base.critical),
+    };
+  }
+  return next;
+}
+
+/**
+ * 读取与 pi-usage 相同结构的 usage.json，继承顶层 display 与 providers.ustc 覆盖。
+ * 顶层 windows 属于 pi-usage 的窗口 ID（如 fiveHour/weekly），不会套用到 USTC；
+ * 仅 providers.ustc.windows 可显式选择 3h/12h/24h。
+ */
+export function parseQuotaStatusStyle(document: unknown): QuotaStatusStyle {
+  const root = isRecord(document) ? document : {};
+  const display = isRecord(root.display) ? root.display : {};
+  const providers = isRecord(root.providers) ? root.providers : {};
+  const provider = isRecord(providers.ustc) ? providers.ustc : {};
+  const providerDisplay = isRecord(provider.display) ? provider.display : {};
+
+  let style = applyDisplayOverrides(DEFAULT_QUOTA_STATUS_STYLE, display);
+  style = applyDisplayOverrides(style, providerDisplay);
+  if (typeof display.status === "boolean") style.enabled = display.status;
+  if (typeof provider.enabled === "boolean") style.enabled = style.enabled && provider.enabled;
+  if (Array.isArray(provider.windows)) {
+    const ids = provider.windows
+      .map(readNonEmptyText)
+      .filter((id): id is string => id !== undefined)
+      .map((id) => id.toLowerCase());
+    style.windows = ids;
+  }
+  return style;
+}
+
+function orderStatusWindows(
+  windows: readonly QuotaWindow[],
+  selected: readonly string[] | undefined,
+): QuotaWindow[] {
+  if (!selected) return [...windows];
+  const byId = new Map<string, QuotaWindow>();
+  for (const window of windows) {
+    const id = window.id.toLowerCase();
+    if (!byId.has(id)) byId.set(id, window);
+  }
+  return selected.flatMap((id) => {
+    const window = byId.get(id.toLowerCase());
+    return window ? [window] : [];
+  });
+}
+
+function formatStatusReset(resetAt: string | null, format: QuotaResetFormat, now = Date.now()): string | undefined {
+  if (!resetAt) return undefined;
+  const ms = Date.parse(resetAt);
+  if (!Number.isFinite(ms)) return undefined;
+  const seconds = Math.max(0, Math.round((ms - now) / 1000));
+  const days = Math.floor(seconds / 86_400);
+  const hours = Math.floor((seconds % 86_400) / 3_600);
+  const minutes = Math.floor((seconds % 3_600) / 60);
+  const countdown = days ? `${days}d${hours}h` : hours ? `${hours}h${minutes}m` : `${minutes}m`;
+  if (format === "compact") return countdown;
+  const clock = new Date(ms).toLocaleTimeString(undefined, {
+    ...(seconds > 86_400 ? { weekday: "short" } : {}),
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return format === "both" ? `${countdown} (${clock})` : clock;
+}
+
+function selectedStatusColor(
+  colors: false | QuotaStatusColors,
+  usedPercent: number,
+): { color: string; fallback: string } | undefined {
+  if (!colors) return undefined;
+  const used = Math.round(usedPercent);
+  if (used >= colors.critical.at) return { color: colors.critical.color, fallback: "error" };
+  if (used >= colors.warning.at) return { color: colors.warning.color, fallback: "warning" };
+  return { color: colors.normal, fallback: "dim" };
+}
+
+function applyStatusColor(
+  theme: ThemeLike | undefined,
+  text: string,
+  selected: { color: string; fallback: string } | undefined,
+): string {
+  if (!selected || !theme?.fg) return text;
+  try {
+    return theme.fg(selected.color, text);
+  } catch {
+    try {
+      return theme.fg(selected.fallback, text);
+    } catch {
+      return text;
+    }
+  }
+}
+
+/**
+ * 页脚状态栏文本：按 pi-usage 的 display 配置渲染每个窗口
+ * （默认 `{remaining}%/{label} · {reset}` + `{separator}` + compact 倒计时 + 逐窗口颜色）。
+ */
+export function formatQuotaStatus(
+  snapshot: QuotaSnapshot | undefined,
+  theme?: ThemeLike,
+  style: QuotaStatusStyle = DEFAULT_QUOTA_STATUS_STYLE,
+  now = Date.now(),
+): string | undefined {
+  if (!style.enabled) return undefined;
   if (!snapshot || snapshot.windows.length === 0) {
     if (snapshot?.error) {
       const text = "USTC 额度不可用";
@@ -491,26 +677,31 @@ export function formatQuotaStatus(snapshot: QuotaSnapshot | undefined, theme?: T
     }
     return undefined;
   }
-  const windows = worstWindowById(snapshot.windows);
+  const windows = orderStatusWindows(worstWindowById(snapshot.windows), style.windows);
+  const staleMarker = snapshot.stale && style.staleMarker ? style.staleMarker : "";
   const parts: string[] = [];
   for (const window of windows) {
-    const percent = remainingPercentOf(window);
-    parts.push(`${window.id} ${percent === null ? "?" : `${Math.round(percent)}%`}`);
+    const usedPercent = usedPercentOf(window);
+    if (usedPercent === null) continue;
+    const used = Math.round(usedPercent);
+    const remaining = Math.max(0, 100 - used);
+    const reset = formatStatusReset(window.resetAt, style.resetFormat, now);
+    let text = style.format;
+    if (reset !== undefined) text = text.replaceAll("{reset}", reset);
+    else text = text.replace(/\s*[^\w\s{}%]*\{reset\}/gu, "");
+    text = text
+      .replaceAll("{percent}", String(used))
+      .replaceAll("{remaining}", String(remaining))
+      .replaceAll("{label}", window.id)
+      .replace(/(\s*)\{stale\}/gu, (_match, space: string) => (staleMarker ? space + staleMarker : ""))
+      .trim();
+    if (!text) continue;
+    const color = selectedStatusColor(style.colors, usedPercent);
+    parts.push(applyStatusColor(theme, text, color));
   }
   if (parts.length === 0) return undefined;
-  let nextReset: number | null = null;
-  for (const window of snapshot.windows) {
-    if (!window.resetAt) continue;
-    const ms = Date.parse(window.resetAt);
-    if (!Number.isFinite(ms)) continue;
-    if (nextReset === null || ms < nextReset) nextReset = ms;
-  }
-  const reset = nextReset !== null ? ` ↻${formatCountdown(new Date(nextReset).toISOString())}` : "";
-  const stale = snapshot.stale ? " (旧)" : "";
-  const body = `${parts.join(" · ")}${reset}${stale}`;
-  if (!theme?.fg) return `USTC 剩 ${body}`;
-  const color = snapshotSeverity(snapshot);
-  return `${theme.fg("dim", "USTC 剩 ")}${theme.fg(color, body)}`;
+  const suffix = staleMarker && !style.format.includes("{stale}") ? ` ${staleMarker}` : "";
+  return parts.join(style.separator) + suffix;
 }
 
 function cellWidth(text: string): number {

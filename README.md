@@ -93,15 +93,24 @@ pi -e .
 当当前模型 provider 是 `ustc` 时，页脚显示（key: `ustc.quota`）：
 
 ```text
-USTC 剩 3h 92% · 12h 96% · 24h 95% ↻1h 37m
+92%/3h · 2h20m | 96%/12h · 2h20m | 94%/24h · 2h20m
 ```
 
-- 百分比由中科大返回的预算计算：`剩余% = (max_budget - current_spend) / max_budget × 100`；
-  `已用% = current_spend / max_budget × 100`。
+样式直接复用 `~/.pi/agent/usage.json` 中与 pi-usage 相同的 display 配置（缺省时使用 pi-usage 默认值）：
+
+- 读取 `display.format`、`display.separator`、`display.resetFormat`、`display.staleMarker`、
+  `display.colors`、`display.status`；`providers.ustc.display` / `enabled` 可覆盖。
+- `providers.ustc.windows` 可用 USTC 的窗口 ID（如 `["3h", "12h", "24h"]`）选择/排序；
+  顶层 `windows` 是 pi-usage 的窗口 ID（`fiveHour`/`weekly` 等），不会套用到 USTC。
+- 模板占位符与 pi-usage 一致：`{percent}`（已用%、四舍五入）、`{remaining}`（`100 - {percent}`）、
+  `{label}`（窗口 ID）、`{reset}`（按 `resetFormat` 格式化的重置倒计时/时间）、`{stale}`。
+- 颜色按**每个窗口的已用比例**分别着色，默认 `dim` / 已用 ≥80% `warning` / 已用 ≥90% `error`，
+  可在 usage.json 的 `display.colors` 中调整或设为 `false`。
+- `resetFormat: "compact"` 输出如 `2h20m`、`1d4h`；重置时间为北京时间（各窗口独立显示）。
+- 百分比由中科大返回的预算计算：`已用% = current_spend / max_budget × 100`，
+  `剩余% = 100 - round(已用%)`。
 - 统一认证模式含账户共享 `24h` 窗口；API Key 模式只有 `3h/12h`（见下文）。
-- `↻` 是各窗口中最接近的下一次重置倒计时（北京时间）。
-- 颜色按剩余比例：正常绿色 / 剩余 ≤30% 黄色 / 剩余 ≤10% 红色。
-- 最近一次刷新失败时保留上一次数据并标 `(旧)`。
+- 最近一次刷新失败时保留上一次数据并追加 `staleMarker`（默认 `(stale)`）。
 
 ### `/ustc-quota`
 

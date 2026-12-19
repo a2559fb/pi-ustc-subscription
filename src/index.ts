@@ -37,7 +37,9 @@ import {
   formatQuotaStatus,
   formatQuotaSummary,
   mergeQuotaSnapshot,
+  parseQuotaStatusStyle,
   parseUsageDocument,
+  type QuotaStatusStyle,
   type KeyInfoParsed,
   type QuotaModelLike,
   type QuotaSnapshot,
@@ -80,11 +82,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 与 pi-usage 共用 usage.json 的 display 样式；缺失或损坏时回退到 pi-usage 默认值。 */
+function readQuotaStatusStyle(): QuotaStatusStyle {
+  try {
+    const path = join(getAgentDir(), "usage.json");
+    return parseQuotaStatusStyle(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
+    return parseQuotaStatusStyle(undefined);
+  }
+}
+
 export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
   // ---------------------------------------------------------------------------
   // 模型目录 / 价格
   // ---------------------------------------------------------------------------
   let lastAuthorizedIds: Set<string> | undefined;
+  let quotaStatusStyle: QuotaStatusStyle = readQuotaStatusStyle();
   let currentModels: UstcModel[] = buildUstcModels({
     snapshot: OFFICIAL_CATALOG_SNAPSHOT,
     baseUrl: USTC_API_BASE,
@@ -324,7 +337,7 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
       return;
     }
     if (snapshot) {
-      ctx.ui.setStatus(STATUS_KEY, formatQuotaStatus(snapshot, ctx.ui.theme));
+      ctx.ui.setStatus(STATUS_KEY, formatQuotaStatus(snapshot, ctx.ui.theme, quotaStatusStyle));
       return;
     }
     if (lastQuotaError) {
@@ -409,6 +422,7 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     statusCtx = ctx;
+    quotaStatusStyle = readQuotaStatusStyle();
     updateStatus(ctx);
     if (!ctx.hasUI) return;
     if (timer) clearInterval(timer);
