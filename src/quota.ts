@@ -140,6 +140,18 @@ function toIsoTime(value: unknown): string | null {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
+/** 重置时间：优先上游 reset_at；缺失时用上游 resets_in_seconds 相对当前时刻推算。 */
+function toResetIso(item: Record<string, unknown>, now: number): string | null {
+  const resetAt = toIsoTime(item.reset_at);
+  if (resetAt) return resetAt;
+  const seconds = toNumber(item.resets_in_seconds);
+  if (seconds !== null && seconds >= 0) {
+    const date = new Date(now + seconds * 1000);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+  return null;
+}
+
 function windowId(value: unknown): string | null {
   if (typeof value !== "string" || value.trim() === "") return null;
   const trimmed = value.trim().toLowerCase();
@@ -230,8 +242,8 @@ export function parseKeyInfoDocument(document: unknown): KeyInfoParsed {
   };
 }
 
-/** 解析 `/ai/api/v1/usage` 文档。 */
-export function parseUsageDocument(document: unknown): UsageParsed {
+/** 解析 `/ai/api/v1/usage` 文档。重置时间只读上游字段，不按 3h/12h 自行推算边界。 */
+export function parseUsageDocument(document: unknown, now: number = Date.now()): UsageParsed {
   const root = document && typeof document === "object" ? (document as Record<string, unknown>) : {};
   const overallStatus = typeof root.status === "string" ? root.status : null;
   const freshness = typeof root.freshness === "string" ? root.freshness : null;
@@ -271,7 +283,7 @@ export function parseUsageDocument(document: unknown): UsageParsed {
         used,
         limit,
         remaining: used === null ? null : limit - used,
-        resetAt: toIsoTime(item.reset_at),
+        resetAt: toResetIso(item, now),
         status: typeof item.status === "string" ? item.status : null,
       });
     }
@@ -296,7 +308,7 @@ export function parseUsageDocument(document: unknown): UsageParsed {
             used,
             limit,
             remaining: used === null ? null : limit - used,
-            resetAt: toIsoTime(item.reset_at),
+            resetAt: toResetIso(item, now),
             status: typeof item.status === "string" ? item.status : null,
           });
         }

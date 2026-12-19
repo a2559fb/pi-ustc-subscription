@@ -99,6 +99,21 @@ test("parseUsageDocument ignores stale, unlimited and broken snapshots", () => {
   assert.equal(parsed.windows.length, 0);
 });
 
+test("parseUsageDocument falls back to resets_in_seconds when reset_at is missing", () => {
+  const doc = structuredClone(usageDoc) as any;
+  delete doc.key.budget_windows[0].reset_at;
+  doc.key.budget_windows[0].resets_in_seconds = 3600;
+  delete doc.account.reset_at;
+  doc.account.resets_in_seconds = 7200;
+  const now = 1_000_000;
+  const parsed = parseUsageDocument(doc, now);
+  assert.equal(parsed.windows.find((w) => w.id === "3h")!.resetAt, new Date(now + 3_600_000).toISOString());
+  assert.equal(parsed.windows.find((w) => w.id === "24h")!.resetAt, new Date(now + 7_200_000).toISOString());
+  // reset_at 存在时优先于 resets_in_seconds
+  const normal = parseUsageDocument(usageDoc, now);
+  assert.equal(normal.windows[0]!.resetAt, "2026-12-18T16:00:00.000Z");
+});
+
 test("mergeQuotaSnapshot prefers live key windows and adds account 24h", () => {
   const keyInfo = parseKeyInfoDocument(keyInfoDoc);
   const usage = parseUsageDocument(usageDoc);
