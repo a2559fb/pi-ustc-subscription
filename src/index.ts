@@ -501,16 +501,19 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
       if (ctx.mode === "tui") {
         await ctx.ui.custom<void>(
           (tui, theme, keybindings, done) => {
+            const shortcut = (keys: string, action: string) => theme.fg("dim", keys) + theme.fg("muted", ` ${action}`);
+            const makeHint = () => [shortcut("r", "refresh"), shortcut("escape", "close")].join(theme.fg("muted", " · "));
             let lines = formatQuotaPanel(snapshot!, quotaModel, { theme });
-            let hint = theme.fg("dim", "r 刷新 · Esc/q 关闭");
+            let hint = makeHint();
             let busy = false;
             const setLines = () => {
               lines = formatQuotaPanel(snapshot!, quotaModel, { theme });
-              hint = theme.fg("dim", "r 刷新 · Esc/q 关闭");
+              hint = makeHint();
             };
             return {
               render(width: number): string[] {
-                return [...lines, "", hint].map((line) => truncateToWidth(line, width, "…"));
+                const visibleHint = truncateToWidth(hint, width, "");
+                return [...lines, "", visibleHint].map((line) => truncateToWidth(line, width, "…"));
               },
               handleInput(data: string) {
                 if (keybindings.matches(data, "tui.select.cancel") || data === "q") {
@@ -527,7 +530,7 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
                       setLines();
                     } else {
                       lines = [theme.fg("error", lastQuotaError ?? "未能获取额度")];
-                      hint = theme.fg("dim", "Esc/q 关闭");
+                      hint = makeHint();
                     }
                     tui.requestRender();
                   });
@@ -536,7 +539,6 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
               invalidate() {},
             };
           },
-          { overlay: true },
         );
         return;
       }

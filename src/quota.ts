@@ -696,41 +696,24 @@ export function formatQuotaStatus(
   return parts.join(style.separator) + suffix;
 }
 
-function cellWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
-    width +=
-      (code >= 0x1100 && code <= 0x115f) ||
-      (code >= 0x2e80 && code <= 0xa4cf) ||
-      (code >= 0xac00 && code <= 0xd7a3) ||
-      (code >= 0xf900 && code <= 0xfaff) ||
-      (code >= 0xfe30 && code <= 0xfe6f) ||
-      (code >= 0xff00 && code <= 0xff60) ||
-      (code >= 0xffe0 && code <= 0xffe6)
-        ? 2
-        : 1;
-  }
-  return width;
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, value));
 }
 
-function padCell(text: string, width: number): string {
-  return text + " ".repeat(Math.max(0, width - cellWidth(text)));
-}
-
-function formatTable(rows: string[][]): string[] {
-  const widths = rows[0]!.map((_, index) => Math.max(...rows.map((row) => cellWidth(row[index] ?? ""))));
-  return rows.map((row) =>
-    row
-      .map((cell, index) => padCell(cell ?? "", widths[index]!))
-      .join("  ")
-      .replace(/\s+$/u, ""),
-  );
+function barColorFor(usedPercent: number): { color: string; fallback: string } {
+  const thresholds = DEFAULT_QUOTA_STATUS_COLORS;
+  const used = Math.round(usedPercent);
+  if (used >= thresholds.critical.at) return { color: thresholds.critical.color, fallback: "error" };
+  if (used >= thresholds.warning.at) return { color: thresholds.warning.color, fallback: "warning" };
+  return { color: "success", fallback: "success" };
 }
 
 export interface QuotaPanelOptions {
   theme?: ThemeLike;
   now?: number;
+  /** 进度条宽度（字符数），默认 30，与 pi-usage 一致。 */
+  barWidth?: number;
 }
 
 function formatRate(value: number): string {
@@ -738,7 +721,15 @@ function formatRate(value: number): string {
   return String(Number(value.toFixed(6)));
 }
 
-/** 生成 `/ustc-quota` 详细面板文本行（额度按百分比显示，不显示平台代币或人民币金额）。 */
+function formatDetailLine(label: string, value: string): string {
+  return `${label}: ${value}`;
+}
+
+/**
+ * 生成 `/ustc-quota` 面板文本行，布局参考 pi-usage 的 `/usage`：
+ * 标题 + 每个窗口的标签 / 进度条 / X% used + 明细 + 更新时间 + 快捷键提示。
+ * 不显示重置时间或倒计时；额度只按用量百分比展示。
+ */
 export function formatQuotaPanel(
   snapshot: QuotaSnapshot,
   model: QuotaModelLike | null | undefined,
@@ -747,23 +738,18 @@ export function formatQuotaPanel(
   const theme = options.theme;
   const bold = (text: string) => (theme?.bold ? theme.bold(text) : text);
   const fg = (color: string, text: string) => (theme?.fg ? theme.fg(color, text) : text);
+  const barWidth = Math.max(8, Math.floor(options.barWidth ?? 30));
 
   const lines: string[] = [];
-  lines.push(bold(fg("accent", "中国科大词元计划 · 额度")));
+  lines.push(`${bold("中国科大词元计划")}${fg("dim", " (ustc)")}`);
+  lines.push("");
+
   const modeLabel = snapshot.mode === "oauth" ? "统一身份认证" : "API Key";
   const sourceLabel =
     snapshot.source === "mixed" ? "usage + /key/info" : snapshot.source === "usage" ? "官方 usage" : "/key/info";
   const meta: string[] = [`方式: ${modeLabel}`, `数据源: ${sourceLabel}`];
   if (snapshot.accountLabel) meta.push(`账号: ${snapshot.accountLabel}`);
-  if (snapshot.rpmLimit) meta.push(`RPM: ${snapshot.rpmLimit}`);
-  if (snapshot.maxParallelRequests) meta.push(`并发: ${snapshot.maxParallelRequests}`);
-  lines.push(meta.join(" · "));
-  const updated = snapshot.dataUpdatedAt ?? new Date(snapshot.fetchedAt).toISOString();
-  lines.push(
-    `快照更新: ${formatTime(updated)}（北京时间）` +
-      (snapshot.platformScope ? ` · 预算作用域: ${snapshot.platformScope}` : ""),
-  );
-  if (snapshot.stale) lines.push(fg("warning", "最近一次刷新失败，以下为上一次有效数据。"));
+  lines.push(fg("dim", meta.join(" · ")));
   lines.push("");
 
   if (snapshot.windows.length === 0) {
@@ -771,29 +757,48 @@ export function formatQuotaPanel(
     return lines;
   }
 
-  const table: string[][] = [["窗口", "范围", "已用%", "剩余%"]];
   for (const window of snapshot.windows) {
-    table.push([
-      window.id,
-      window.label,
-      formatUsedPercent(window),
-      formatRemainingPercent(window),
-    ]);
-  }
-  lines.push(...formatTable(table));
-  lines.push("");
-
-  if (model) {
-    const rates = model.cost;
-    const label = model.priceEstimated ? "按额度倍率估算" : "第一方参考价";
-    const ref = model.priceReference ? `（${model.priceReference}）` : "";
-    lines.push(
-      `当前模型 ${model.id} ${label}${ref}（USD/百万 Token）：输入 $${formatRate(rates.input)} · 输出 $${formatRate(rates.output)} · 缓存读 $${formatRate(rates.cacheRead)} · 缓存写 $${formatRate(rates.cacheWrite)}`,
-    );
+    const usedPercent = usedPercentOf(window);
+    const label = `${window.id} (${window.label})`;
+    lines.push(label);
+    if (usedPercent === null) {
+      lines.push(`${fg("dim", "░".repeat(barWidth))}  ?% used`);
+    } else {
+      const clamped = clampPercent(usedPercent);
+      const filled = Math.round((clamped / 100) * barWidth);
+      const selected = barColorFor(usedPercent);
+      const bar =
+        applyStatusColor(theme, "█".repeat(filled), selected) +
+        fg("dim", "░".repeat(Math.max(0, barWidth - filled)));
+      lines.push(`${bar}  ${Math.round(clamped)}% used`);
+    }
     lines.push("");
   }
 
+  const details: string[] = [];
+  if (snapshot.rpmLimit) details.push(formatDetailLine("RPM", String(snapshot.rpmLimit)));
+  if (snapshot.maxParallelRequests) details.push(formatDetailLine("并发", String(snapshot.maxParallelRequests)));
+  if (snapshot.platformScope) details.push(formatDetailLine("预算作用域", snapshot.platformScope));
+  if (model) {
+    details.push(formatDetailLine("当前模型", `${model.id}${model.priceReference ? ` (${model.priceReference})` : ""}`));
+    const rates = model.cost;
+    details.push(
+      formatDetailLine(
+        model.priceEstimated ? "估算价 (USD/百万 Token)" : "参考价 (USD/百万 Token)",
+        `输入 $${formatRate(rates.input)} · 输出 $${formatRate(rates.output)} · 缓存读 $${formatRate(rates.cacheRead)} · 缓存写 $${formatRate(rates.cacheWrite)}`,
+      ),
+    );
+  }
+  for (const detail of details) lines.push(detail);
+  if (details.length > 0) lines.push("");
+
+  const updated = snapshot.dataUpdatedAt ?? new Date(snapshot.fetchedAt).toISOString();
+  lines.push(fg("dim", `Updated ${formatTime(updated)}`));
+  if (snapshot.stale) lines.push(fg("warning", "最近一次刷新失败，以上为上一次有效数据。"));
+  if (snapshot.error && !snapshot.stale) lines.push(fg("warning", `刷新失败: ${snapshot.error}`));
+
   if (snapshot.mode === "apikey" && !snapshot.windows.some((w) => w.id === "24h")) {
+    lines.push("");
     lines.push(
       fg(
         "warning",
@@ -802,17 +807,16 @@ export function formatQuotaPanel(
     );
   }
   if (snapshot.mode === "oauth" && !snapshot.windows.some((w) => w.id === "24h")) {
+    lines.push("");
     lines.push(
-      fg(
-        "warning",
-        "提示: 官方 usage 快照暂未包含账户级 24h 窗口；请稍后按 r 刷新，或到平台控制台确认。",
-      ),
+      fg("warning", "提示: 官方 usage 快照暂未包含账户级 24h 窗口；请稍后按 r 刷新，或到平台控制台确认。"),
     );
   }
+  lines.push("");
   lines.push(
     fg(
       "dim",
-      "说明: 平台额度是自定义代币（不代表真实人民币），此处仅按百分比显示；模型成本按第一方 API 公开价（USD/百万 Token）估算，与平台额度无关。各窗口约束同一份消费，可用额度取最小剩余。",
+      "平台额度是自定义代币（不代表真实人民币），仅按用量百分比展示；3h/12h 为滚动窗口，不显示重置时间。各窗口约束同一份消费，可用额度取最小剩余。",
     ),
   );
   return lines;

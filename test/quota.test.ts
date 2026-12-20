@@ -154,18 +154,21 @@ test("quota display uses percentages only, never currency symbols", () => {
   );
   const text = lines.join("\n");
   assert.match(text, /中国科大词元计划/);
-  assert.match(text, /已用%/);
-  assert.match(text, /剩余%/);
-  assert.ok(!text.includes("重置时间"));
-  assert.ok(!text.includes("倒计时"));
-  assert.ok(!text.includes("12-19 00:00"));
-  assert.match(text, /8\.3%/);
-  assert.match(text, /91\.7%/);
-  assert.match(text, /平台额度是自定义代币/);
-  assert.match(text, /第一方参考价（DeepSeek V4\.1 Flash）/);
-  assert.match(text, /USD\/百万 Token/);
+  // pi-usage /usage 风格：每个窗口显示标签、进度条与 used%
+  assert.match(text, /3h \(Key\)/);
+  assert.match(text, /8% used/);
+  assert.match(text, /4% used/);
+  assert.match(text, /6% used/);
+  assert.match(text, /[█░]{30}/);
+  assert.match(text, /当前模型: deepseek-flash \(DeepSeek V4\.1 Flash\)/);
+  assert.match(text, /参考价 \(USD\/百万 Token\)/);
   assert.match(text, /输入 \$0\.3/);
   assert.match(text, /输出 \$1\.2/);
+  assert.match(text, /Updated 2026-12-18 21:39:30/);
+  assert.match(text, /平台额度是自定义代币/);
+  assert.ok(!text.includes("重置时间:"));
+  assert.ok(!text.includes("倒计时"));
+  assert.ok(!text.includes("12-19 00:00"));
   assert.ok(!text.includes("¥"));
   assert.ok(!text.includes("tokens"));
   assert.ok(!text.includes("折算"));
@@ -269,6 +272,7 @@ test("API Key mode panel explains missing 24h window", () => {
   const text = formatQuotaPanel(snapshot, null).join("\n");
   assert.match(text, /只返回 Key 级窗口/);
   assert.match(text, /统一身份认证/);
+  assert.match(text, /3h \(Key\)/);
 });
 
 test("official catalog metadata is used but USTC platform prices are ignored", () => {
