@@ -6,7 +6,7 @@
  * - 模型价格：使用模型厂商第一方 API 公开价目（USD/百万 Token，见 first-party-prices.ts）；
  *   中科大官方目录只用于模型 ID / 显示名 / 上下文等元数据（平台内部计费系数不作为真实货币）。
  * - 额度：通过 /ai/api/v1/usage（统一认证）和 /key/info（API Key）读取中科大返回的用量，
- *   在页脚按百分比显示剩余额度与最近重置倒计时，/ustc-quota 查看详细窗口。
+ *   在页脚按百分比显示剩余额度，/ustc-quota 查看详细窗口（不显示重置时间）。
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -481,7 +481,7 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
   }
 
   pi.registerCommand("ustc-quota", {
-    description: "查询中国科大词元计划额度、重置时间与当前模型 token 折算",
+    description: "查询中国科大词元计划额度与当前模型参考价（仅显示用量百分比）",
     handler: async (_args, ctx: ExtensionCommandContext) => {
       if (ctx.mode === "json") {
         process.stderr.write("pi-ustc-subscription: /ustc-quota is not supported in JSON mode.\n");

@@ -134,13 +134,9 @@ test("quota display uses percentages only, never currency symbols", () => {
     windows: ["fiveHour", "weekly"],
     display: { format: "{remaining}%/{label} · {reset}", separator: " | ", resetFormat: "compact" },
   });
-  const status = formatQuotaStatus(
-    snapshot,
-    { fg: (_color, text) => text },
-    style,
-    Date.parse("2026-12-18T13:40:00Z"),
-  )!;
-  assert.equal(status, "92%/3h · 2h20m | 96%/12h · 2h20m | 94%/24h · 2h20m");
+  const status = formatQuotaStatus(snapshot, { fg: (_color, text) => text }, style)!;
+  assert.equal(status, "92%/3h | 96%/12h | 94%/24h");
+  assert.ok(!status.includes("2h20m"));
   assert.ok(!status.includes("USTC 剩"));
   assert.ok(!status.includes("↻"));
   assert.ok(!status.includes("¥"));
@@ -160,6 +156,9 @@ test("quota display uses percentages only, never currency symbols", () => {
   assert.match(text, /中国科大词元计划/);
   assert.match(text, /已用%/);
   assert.match(text, /剩余%/);
+  assert.ok(!text.includes("重置时间"));
+  assert.ok(!text.includes("倒计时"));
+  assert.ok(!text.includes("12-19 00:00"));
   assert.match(text, /8\.3%/);
   assert.match(text, /91\.7%/);
   assert.match(text, /平台额度是自定义代币/);
@@ -174,6 +173,7 @@ test("quota display uses percentages only, never currency symbols", () => {
   const summary = formatQuotaSummary(snapshot);
   assert.match(summary, /已用 8\.3%，剩余 91\.7%/);
   assert.ok(!summary.includes("¥"));
+  assert.ok(!summary.includes("重置"));
 });
 
 test("severity thresholds use remaining percentage", () => {
@@ -227,9 +227,9 @@ test("quota status style follows pi-usage config and per-window colors", () => {
     snapshot,
     { fg: (color, text) => { colors.push(color); return `[${color}]${text}`; } },
     style,
-    Date.parse("2026-12-18T13:40:00Z"),
   )!;
-  assert.equal(status, "[warning]80% used/24h ((stale)) 2h20m | [dim]50% used/3h ((stale)) 2h20m");
+  assert.equal(status, "[warning]80% used/24h ((stale)) | [dim]50% used/3h ((stale))");
+  assert.ok(!status.includes("2h20m"));
   assert.deepEqual(colors, ["warning", "dim"]);
 
   const disabled = parseQuotaStatusStyle({ display: { status: false } });

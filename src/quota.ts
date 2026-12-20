@@ -96,10 +96,10 @@ const DEFAULT_QUOTA_STATUS_COLORS: QuotaStatusColors = {
   critical: { at: 90, color: "error" },
 };
 
-/** 与 pi-usage 默认值一致；实际运行时优先读取本机 usage.json 的 display 配置。 */
+/** 默认只显示用量百分比；即使使用 pi-usage 风格配置，也不展示重置时间。 */
 export const DEFAULT_QUOTA_STATUS_STYLE: QuotaStatusStyle = {
   enabled: true,
-  format: "{percent}%/{label} ↺{reset}",
+  format: "{percent}%/{label}",
   separator: " ",
   resetFormat: "compact",
   staleMarker: "(stale)",
@@ -625,24 +625,6 @@ function orderStatusWindows(
   });
 }
 
-function formatStatusReset(resetAt: string | null, format: QuotaResetFormat, now = Date.now()): string | undefined {
-  if (!resetAt) return undefined;
-  const ms = Date.parse(resetAt);
-  if (!Number.isFinite(ms)) return undefined;
-  const seconds = Math.max(0, Math.round((ms - now) / 1000));
-  const days = Math.floor(seconds / 86_400);
-  const hours = Math.floor((seconds % 86_400) / 3_600);
-  const minutes = Math.floor((seconds % 3_600) / 60);
-  const countdown = days ? `${days}d${hours}h` : hours ? `${hours}h${minutes}m` : `${minutes}m`;
-  if (format === "compact") return countdown;
-  const clock = new Date(ms).toLocaleTimeString(undefined, {
-    ...(seconds > 86_400 ? { weekday: "short" } : {}),
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  return format === "both" ? `${countdown} (${clock})` : clock;
-}
-
 function selectedStatusColor(
   colors: false | QuotaStatusColors,
   usedPercent: number,
@@ -672,14 +654,13 @@ function applyStatusColor(
 }
 
 /**
- * 页脚状态栏文本：按 pi-usage 的 display 配置渲染每个窗口
- * （默认 `{remaining}%/{label} · {reset}` + `{separator}` + compact 倒计时 + 逐窗口颜色）。
+ * 页脚状态栏文本：只显示各窗口用量/剩余百分比，不显示重置时间。
+ * 兼容 pi-usage 风格的 display.format；其中的 {reset} 会被移除。
  */
 export function formatQuotaStatus(
   snapshot: QuotaSnapshot | undefined,
   theme?: ThemeLike,
   style: QuotaStatusStyle = DEFAULT_QUOTA_STATUS_STYLE,
-  now = Date.now(),
 ): string | undefined {
   if (!style.enabled) return undefined;
   if (!snapshot || snapshot.windows.length === 0) {
@@ -697,10 +678,9 @@ export function formatQuotaStatus(
     if (usedPercent === null) continue;
     const used = Math.round(usedPercent);
     const remaining = Math.max(0, 100 - used);
-    const reset = formatStatusReset(window.resetAt, style.resetFormat, now);
     let text = style.format;
-    if (reset !== undefined) text = text.replaceAll("{reset}", reset);
-    else text = text.replace(/\s*[^\w\s{}%]*\{reset\}/gu, "");
+    // 去掉 {reset} 及其前面的装饰性分隔符；额度展示不提示重置时间。
+    text = text.replace(/\s*[·|,/–—-]?\s*\{reset\}/gu, "");
     text = text
       .replaceAll("{percent}", String(used))
       .replaceAll("{remaining}", String(remaining))
@@ -764,7 +744,6 @@ export function formatQuotaPanel(
   model: QuotaModelLike | null | undefined,
   options: QuotaPanelOptions = {},
 ): string[] {
-  const now = options.now ?? Date.now();
   const theme = options.theme;
   const bold = (text: string) => (theme?.bold ? theme.bold(text) : text);
   const fg = (color: string, text: string) => (theme?.fg ? theme.fg(color, text) : text);
@@ -792,15 +771,13 @@ export function formatQuotaPanel(
     return lines;
   }
 
-  const table: string[][] = [["窗口", "范围", "已用%", "剩余%", "重置时间(北京)", "倒计时"]];
+  const table: string[][] = [["窗口", "范围", "已用%", "剩余%"]];
   for (const window of snapshot.windows) {
     table.push([
       window.id,
       window.label,
       formatUsedPercent(window),
       formatRemainingPercent(window),
-      formatTime(window.resetAt, true),
-      formatCountdown(window.resetAt, now),
     ]);
   }
   lines.push(...formatTable(table));
@@ -851,7 +828,7 @@ export function formatQuotaSummary(snapshot: QuotaSnapshot | undefined): string 
     "USTC 额度",
     ...windows.map(
       (window) =>
-        `${window.id}(${window.label}) 已用 ${formatUsedPercent(window)}，剩余 ${formatRemainingPercent(window)}，重置 ${formatTime(window.resetAt, true)}`,
+        `${window.id}(${window.label}) 已用 ${formatUsedPercent(window)}，剩余 ${formatRemainingPercent(window)}`,
     ),
   ].join("；");
 }
