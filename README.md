@@ -8,6 +8,7 @@
   - **使用科大统一身份认证登录**：OAuth + PKCE（浏览器本机回调或设备码），登录后自动获取模型网关凭据与账号可用模型；
   - **API Key 回退**：手动填写模型平台 `sk-...`，或设置 `USTC_API_KEY` / `USTC_LLM_API_KEY`。
 - 自动同步模型列表：基础日常模型优先；`smart/*` 自动路由与已下架 `k3` 不进入列表。
+- **模型白名单（默认全部关闭）**：只有用户通过 `/ustc-models` 手动开启的模型才会出现在 `/model` 并允许调用；未开启模型即使来自旧会话/默认配置也会在请求前被拒绝。配置保存在 `~/.pi/agent/ustc-models.json`。
 - 模型成本按**第一方 API 国际站美元价目**（USD / 百万 Token）估算；未维护模型按平台额度倍率折算。
 - 额度只按**用量百分比**显示：页脚常驻 `92%/3h | 96%/12h | 94%/24h`；`/ustc-quota` 显示与 pi-usage `/usage` 类似的进度条面板。
 
@@ -28,8 +29,30 @@ pi install .     # 安装到 ~/.pi/agent/settings.json
 启动 Pi 后：
 
 1. `/login` → 选择 **使用科大统一身份认证登录**（推荐），或 **Sign in with an API key** 粘贴 `sk-...`。
-2. `/model` → 选择 `ustc/deepseek-flash`、`ustc/qwen-flash`、`ustc/glm-5.3-flash` 等。
-3. 查看额度：页脚状态，或运行 `/ustc-quota`（`r` 刷新，`Esc`/`q` 关闭）。
+2. `/ustc-models` → 用 `Space` 勾选要启用的模型，`Enter` 保存（默认全部关闭）。
+3. `/model` → 选择已开启的模型，如 `ustc/deepseek-flash`、`ustc/qwen-flash`。
+4. 查看额度：页脚状态，或运行 `/ustc-quota`（`r` 刷新，`Esc`/`q` 关闭）。
+
+### 模型开关配置
+
+`/ustc-models` 也支持非交互参数：
+
+```bash
+/ustc-models list                    # 查看模型及开启状态
+/ustc-models enable deepseek-flash   # 开启模型（可写多个，支持 ustc/<id>）
+/ustc-models disable deepseek-flash  # 关闭模型
+/ustc-models reset                   # 全部关闭
+```
+
+配置文件 `~/.pi/agent/ustc-models.json`（或 `$PI_CODING_AGENT_DIR/ustc-models.json`）：
+
+```json
+{
+  "enabledModels": ["deepseek-flash", "qwen-flash"]
+}
+```
+
+文件不存在、为空或格式错误时按全部关闭处理（失败关闭）。
 
 > Pi 1.10.0 的 `pi auth` 子命令不加载扩展 provider，请使用交互式 `/login`。
 
@@ -62,7 +85,7 @@ pi install .     # 安装到 ~/.pi/agent/settings.json
 npm test
 ```
 
-15 项单元测试全部通过（mock OIDC IdP 浏览器/设备码流程、额度解析、百分比展示、定价与过滤）。
+18 项单元测试全部通过（mock OIDC IdP 浏览器/设备码流程、额度解析、百分比展示、定价与过滤、模型开关配置默认关闭与持久化）。
 
 已知限制：
 - 第一方价格不含促销/批量/错峰折扣；`qwen3.8-flash-next` 使用 Qwen3.8-Flash 托管价代理。

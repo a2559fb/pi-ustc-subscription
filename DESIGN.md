@@ -8,6 +8,7 @@
   - 科大统一身份认证 OAuth 登录（浏览器回调 / 设备码），自动换取模型网关凭据与该账号模型目录；
   - 手动填写模型平台 API Key（回退方案），或环境变量 `USTC_API_KEY` / `USTC_LLM_API_KEY`。
 - 自动获取模型列表并过滤：基础日常模型优先；`smart/*` 自动路由和已下架 `k3`/`kimi-k3` 不进入列表；非聊天模型不进入聊天列表。
+- 模型白名单默认全部关闭：用户通过 `/ustc-models` 手动开启的模型才可见并可调用；配置存于 `<agent-dir>/ustc-models.json`。
 - 模型成本（Pi model cost）使用第一方 API 官方美元价目，不用中科大平台内部“价格”系数。
 - 额度只按用量百分比展示（平台额度是自定义代币，不代表真实人民币）；不显示重置时间。
 - 页脚常驻占比状态，`/ustc-quota` 提供与 `pi-usage /usage` 类似的用量面板。
@@ -21,6 +22,7 @@ src/
   index.ts              扩展入口：registerProvider、凭据解析、quota 轮询、页脚状态、/ustc-quota
   oauth.ts              OIDC 浏览器/设备码登录、ID Token 校验、bootstrap、token refresh、usage 查询
   catalog.ts            公开模型目录解析、模型过滤/排序、Pi 模型定义构建、网关 /v1/models
+  model-config.ts       用户模型开关配置（ustc-models.json）解析、原子保存与默认关闭逻辑
   first-party-prices.ts 基础模型第一方美元价目 + 未维护模型的额度倍率估算
   quota.ts              /key/info 与 /ai/api/v1/usage 解析、窗口合并、状态/面板格式化
   catalog-snapshot.ts   官方公开目录静态元数据快照（脚本生成）
@@ -70,7 +72,9 @@ test/
 - 过滤：非聊天模式（decisions / embedding / rerank / image / ocr）与 `smart/default`、`smart/reasoning`、`k3`、`kimi-k3` 排除。
 - 排序：基础列表优先（`deepseek-flash`、`qwen-flash`、`glm-5.3-flash`、`qwen-chat`、`qwen-reasoner`、`qwen3.8-flash-next`、`deepseek-v4-pro`），同系列别名随后。
 - 动态目录刷新由自定义 `refreshModels` 只更新内存中的模型表，不把价格持久化到 `models-store.json`，避免旧缓存覆盖新价目。
-- `/model` 仅展示当前凭据实际可调用的模型（bootstrap `inferenceModels` / `/v1/models` / `availableModelIds`）。
+- `/model` 仅展示当前凭据实际可调用且被用户手动开启的模型（先按 bootstrap `inferenceModels` / `/v1/models` / `availableModelIds` 过滤，再按 `enabledModels` 过滤）。
+- 模型开关配置：`<agent-dir>/ustc-models.json` 的 `enabledModels` 数组（接受裸 ID 或 `ustc/<id>`）；文件缺失、为空或格式无效时一律视为全部关闭。`/ustc-models` 提供 TUI 多选（Space 切换 / Enter 保存 / Esc 取消）以及 `list`、`enable <id...>`、`disable <id...>`、`reset` 文本子命令，保存时原子写入并立即刷新模型可用性。
+- 失败关闭的实际调用保护：`filterModels` 为空时隐藏全部科大模型；同时 provider 的 `stream` / `streamSimple` 在发请求前再次检查开关，未开启的模型（包括旧会话或默认模型）直接返回错误流，不会真正请求上游。
 
 ### 4.2 定价
 
@@ -142,13 +146,15 @@ test/
 - 平台接口/模型目录可能变动；元数据快照可用 `npm run update-catalog` 更新；模型列表动态刷新。
 - 校外网络可能需 iWAN/VPN 才能访问科大认证/模型域名。
 - 额度轮询默认 60 秒，平台快照本身可能有约 30 秒缓存。
+- 模型开关默认全部关闭；升级后首次启动需运行 `/ustc-models` 手动开启模型，否则 `/model` 不会列出任何科大模型。
 
 ## 8. 测试
 
-`npm test`（`node --test`，15 项）覆盖：
+`npm test`（`node --test`，18 项）覆盖：
 - 浏览器 OAuth（mock IdP：PKCE、回调校验、ID Token 验签、bootstrap、refresh 轮换）；
 - 设备码 OAuth（`authorization_pending` → token）；
 - bootstrap 解析与信任边界；
 - `/key/info`、`/ai/api/v1/usage` 解析、stale/unlimited 处理、窗口合并、`resets_in_seconds` 兜底；
 - 仅百分比展示、无货币/token 折算、页脚样式与阈值颜色；
-- 目录只取元数据、平台价格被忽略、基础列表第一方价目、未维护模型倍率估算、`smart/*`/`k3` 过滤与排序。
+- 目录只取元数据、平台价格被忽略、基础列表第一方价目、未维护模型倍率估算、`smart/*`/`k3` 过滤与排序；
+- 模型开关配置默认全部关闭（缺失/损坏/空配置）、ID 规范化与去重、排序原子保存及按开启集合过滤。

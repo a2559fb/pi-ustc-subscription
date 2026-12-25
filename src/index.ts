@@ -3,6 +3,8 @@
  *
  * - /login ustc：支持“统一身份认证”（浏览器自动回调 / 设备码）自动换取模型网关凭据与模型目录；
  *   也可手动填写模型平台 API Key（回退方案）。
+ * - 模型开关：默认全部关闭，用户在 /ustc-models 手动开启的模型才可见并可调用
+ *   （配置保存于 ~/.pi/agent/ustc-models.json，见 model-config.ts）。
  * - 模型价格：使用模型厂商第一方 API 公开价目（USD/百万 Token，见 first-party-prices.ts）；
  *   中科大官方目录只用于模型 ID / 显示名 / 上下文等元数据（平台内部计费系数不作为真实货币）。
  * - 额度：通过 /ai/api/v1/usage（统一认证）和 /key/info（API Key）读取中科大返回的用量，
@@ -12,7 +14,15 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { Model } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  type ApiStreamOptions,
+  type AssistantMessage,
+  type AssistantMessageEventStream,
+  type Model,
+  type SimpleStreamOptions,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { createProvider, openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import {
@@ -26,6 +36,13 @@ import {
 } from "./catalog.ts";
 import { OFFICIAL_CATALOG_SNAPSHOT } from "./catalog-snapshot.ts";
 import { firstPartyPriceFor, type QuotaCoefficients } from "./first-party-prices.ts";
+import {
+  filterModelsByEnabled,
+  loadEnabledModelsConfig,
+  modelIdEnabled,
+  normalizeModelId,
+  saveEnabledModelsConfig,
+} from "./model-config.ts";
 import {
   createUstcOAuth,
   fetchOfficialUsage,
@@ -80,6 +97,33 @@ function credentialModelIds(credential: unknown): Set<string> | undefined {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** 未手动开启的模型在真正发起请求前直接以错误流拒绝，避免旧会话或默认模型绕过筛选。 */
+function blockedModelStream(model: UstcModel): AssistantMessageEventStream {
+  const stream = createAssistantMessageEventStream();
+  const error: AssistantMessage = {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "error",
+    errorMessage: `模型 ${model.id} 未开启。请运行 /ustc-models 手动开启后再使用。`,
+    timestamp: Date.now(),
+  };
+  const event = { type: "error" as const, reason: "error" as const, error };
+  stream.push(event);
+  stream.end(error);
+  return stream;
 }
 
 /** 与 pi-usage 共用 usage.json 的 display 样式；缺失或损坏时回退到 pi-usage 默认值。 */
@@ -242,11 +286,25 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
     return { models: nextModels, authorizedIds };
   }
 
+  function enabledModelIds(): Set<string> {
+    return loadEnabledModelsConfig(getAgentDir()).enabledIds;
+  }
+
+  function modelEnabledForCall(modelId: string): boolean {
+    return modelIdEnabled(enabledModelIds(), modelId);
+  }
+
   function filterModels(models: readonly UstcModel[], credential: unknown): readonly UstcModel[] {
+    const enabled = enabledModelIds();
+    // 默认全部关闭：未手动开启任何模型时不暴露任何科大模型。
+    if (enabled.size === 0) return [];
     const ids = credentialModelIds(credential) ?? lastAuthorizedIds;
-    if (!ids || ids.size === 0) return models;
-    const filtered = models.filter((model) => ids.has(model.id));
-    return filtered.length > 0 ? filtered : models;
+    let authorizedCandidates: readonly UstcModel[] = models;
+    if (ids && ids.size > 0) {
+      const filtered = models.filter((model) => ids.has(model.id));
+      authorizedCandidates = filtered.length > 0 ? filtered : models;
+    }
+    return filterModelsByEnabled(authorizedCandidates, enabled);
   }
 
   const coreProvider = createProvider({
@@ -269,6 +327,14 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
     getModels: () => currentModels,
     getAllModels: () => currentModels,
     filterModels: (models: readonly UstcModel[], credential: unknown) => filterModels(models, credential),
+    stream: (model: UstcModel, context: TranscriptContext, options?: ApiStreamOptions<"openai-completions">) => {
+      if (!modelEnabledForCall(model.id)) return blockedModelStream(model);
+      return coreProvider.stream(model, context, options);
+    },
+    streamSimple: (model: UstcModel, context: TranscriptContext, options?: SimpleStreamOptions) => {
+      if (!modelEnabledForCall(model.id)) return blockedModelStream(model);
+      return coreProvider.streamSimple(model, context, options);
+    },
     refreshModels: async (context: {
       credential?: unknown;
       signal: AbortSignal;
@@ -424,6 +490,12 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
     statusCtx = ctx;
     quotaStatusStyle = readQuotaStatusStyle();
     updateStatus(ctx);
+    const modelConfig = loadEnabledModelsConfig(getAgentDir());
+    if (modelConfig.error) {
+      if (ctx.hasUI) ctx.ui.notify(modelConfig.error, "warning");
+    } else if (modelConfig.enabledIds.size === 0 && ctx.hasUI) {
+      ctx.ui.notify("中国科大模型默认全部关闭：运行 /ustc-models 手动开启要使用的模型。", "warning");
+    }
     if (!ctx.hasUI) return;
     if (timer) clearInterval(timer);
     timer = setInterval(() => {
@@ -479,6 +551,227 @@ export default function ustcSubscriptionExtension(pi: ExtensionAPI): void {
       priceEstimated: price.estimated === true,
     };
   }
+
+  interface ModelChoice {
+    id: string;
+    name: string;
+    available: boolean;
+  }
+
+  function modelChoices(): ModelChoice[] {
+    const seen = new Set<string>();
+    const choices: ModelChoice[] = [];
+    for (const model of currentModels) {
+      if (seen.has(model.id)) continue;
+      seen.add(model.id);
+      choices.push({ id: model.id, name: model.name, available: true });
+    }
+    const { enabledIds } = loadEnabledModelsConfig(getAgentDir());
+    for (const id of [...enabledIds].sort((a, b) => a.localeCompare(b))) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      choices.push({ id, name: "", available: false });
+    }
+    return choices;
+  }
+
+  function modelStatusSummary(enabledIds: ReadonlySet<string>, choices: readonly ModelChoice[]): string {
+    const enabled = choices.filter((choice) => modelIdEnabled(enabledIds, choice.id)).map((choice) => choice.id);
+    if (enabled.length === 0) {
+      return "当前未开启任何中国科大模型（默认全部关闭）。使用 /ustc-models 手动开启。";
+    }
+    return `已开启 ${enabled.length} 个中国科大模型：${enabled.join("、")}`;
+  }
+
+  function formatModelChoiceLines(enabledIds: ReadonlySet<string>, choices: readonly ModelChoice[]): string[] {
+    const enabledCount = choices.filter((choice) => modelIdEnabled(enabledIds, choice.id)).length;
+    const lines = [
+      `中国科大模型（已开启 ${enabledCount}/${choices.length}，默认全部关闭）`,
+      ...choices.map((choice) => {
+        const marker = modelIdEnabled(enabledIds, choice.id) ? "✓" : "○";
+        const name = choice.name && choice.name !== choice.id ? ` (${choice.name})` : "";
+        const unavailable = choice.available ? "" : " [当前不可用]";
+        return `${marker} ${choice.id}${name}${unavailable}`;
+      }),
+    ];
+    if (choices.length === 0) lines.push("（没有可选择的模型）");
+    lines.push("用法：/ustc-models（交互选择）| /ustc-models enable <id...> | disable <id...> | reset");
+    return lines;
+  }
+
+  async function applyEnabledModelIds(
+    ctx: ExtensionContext,
+    ids: Iterable<string>,
+  ): Promise<{ path: string; warning?: string }> {
+    const path = saveEnabledModelsConfig(getAgentDir(), ids);
+    let warning: string | undefined;
+    try {
+      await ctx.modelRegistry.refresh({ providers: [USTC_PROVIDER_ID], allowNetwork: false });
+    } catch (error) {
+      warning = `刷新模型列表失败：${errorMessage(error)}`;
+    }
+    return { path, ...(warning ? { warning } : {}) };
+  }
+
+  pi.registerCommand("ustc-models", {
+    description: "选择允许调用的中国科大模型（默认全部关闭，仅手动开启的模型可用）",
+    handler: async (args, ctx: ExtensionCommandContext) => {
+      if (ctx.mode === "json") {
+        process.stderr.write("pi-ustc-subscription: /ustc-models is not supported in JSON mode.\n");
+        return;
+      }
+      const respond = (message: string, level: "info" | "error" = "info") => {
+        if (ctx.mode === "print") {
+          const stream = level === "error" ? process.stderr : process.stdout;
+          stream.write(`${message}\n`);
+        } else {
+          ctx.ui.notify(message, level);
+        }
+      };
+
+      const tokens = args.trim().split(/\s+/u).filter(Boolean);
+      const action = tokens[0]?.toLowerCase();
+
+      if (!action || action === "list" || action === "status") {
+        const choices = modelChoices();
+        const config = loadEnabledModelsConfig(getAgentDir());
+        if (!action && ctx.mode === "tui") {
+          if (choices.length === 0) {
+            respond("没有可选择的模型。", "error");
+            return;
+          }
+          if (config.error) respond(config.error, "error");
+          const enabled = new Set(config.enabledIds);
+          const result = await ctx.ui.custom<string[] | null>((tui, theme, keybindings, done) => {
+            let cursor = 0;
+            const maxVisible = 10;
+            return {
+              render(width: number): string[] {
+                const lines: string[] = [];
+                lines.push(theme.fg("accent", `选择可用的中国科大模型（默认全部关闭，已开启 ${enabled.size}/${choices.length}）`));
+                lines.push("");
+                const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), choices.length - maxVisible));
+                const end = Math.min(start + maxVisible, choices.length);
+                for (let i = start; i < end; i++) {
+                  const choice = choices[i]!;
+                  const selected = i === cursor;
+                  const checked = modelIdEnabled(enabled, choice.id);
+                  const marker = checked ? theme.fg("success", "[✓]") : theme.fg("dim", "[ ]");
+                  const prefix = selected ? theme.fg("accent", "→ ") : "  ";
+                  const idText = selected ? theme.fg("accent", choice.id) : choice.id;
+                  const name = choice.name && choice.name !== choice.id ? theme.fg("muted", ` (${choice.name})`) : "";
+                  const unavailable = choice.available ? "" : theme.fg("warning", " [当前不可用]");
+                  lines.push(`${prefix}${marker} ${idText}${name}${unavailable}`);
+                }
+                if (start > 0 || end < choices.length) {
+                  lines.push(theme.fg("muted", `  (${cursor + 1}/${choices.length})`));
+                }
+                lines.push("");
+                lines.push(theme.fg("dim", "space 切换 · ↑↓ 移动 · enter 保存 · esc 取消"));
+                return lines.map((line) => truncateToWidth(line, width, "…"));
+              },
+              handleInput(data: string) {
+                if (keybindings.matches(data, "tui.select.cancel") || data === "q") {
+                  done(null);
+                  return;
+                }
+                if (keybindings.matches(data, "tui.select.up") || data === "k") {
+                  cursor = (cursor - 1 + choices.length) % choices.length;
+                  tui.requestRender();
+                  return;
+                }
+                if (keybindings.matches(data, "tui.select.down") || data === "j") {
+                  cursor = (cursor + 1) % choices.length;
+                  tui.requestRender();
+                  return;
+                }
+                if (data === " ") {
+                  const id = normalizeModelId(choices[cursor]!.id);
+                  if (id) {
+                    if (enabled.has(id)) enabled.delete(id);
+                    else enabled.add(id);
+                  }
+                  tui.requestRender();
+                  return;
+                }
+                if (keybindings.matches(data, "tui.select.confirm")) {
+                  done([...enabled]);
+                }
+              },
+              invalidate() {},
+            };
+          });
+          if (result === null) return;
+          const applied = await applyEnabledModelIds(ctx, result);
+          const next = loadEnabledModelsConfig(getAgentDir()).enabledIds;
+          let message = `${modelStatusSummary(next, modelChoices())}（已保存到 ${applied.path}）`;
+          if (applied.warning) message += `\n${applied.warning}`;
+          if (
+            ctx.model?.provider === USTC_PROVIDER_ID &&
+            ctx.model.id &&
+            !modelIdEnabled(next, ctx.model.id)
+          ) {
+            message += `\n当前选中的模型 ${ctx.model.id} 已关闭，后续调用会被阻止；请用 /model 选择已开启的模型。`;
+          }
+          respond(message);
+          return;
+        }
+        if (ctx.mode === "print") {
+          if (config.error) process.stderr.write(`${config.error}\n`);
+          process.stdout.write(`${formatModelChoiceLines(config.enabledIds, choices).join("\n")}\n`);
+          return;
+        }
+        if (config.error) respond(config.error, "error");
+        respond(modelStatusSummary(config.enabledIds, choices));
+        return;
+      }
+
+      const config = loadEnabledModelsConfig(getAgentDir());
+      const next = new Set(config.enabledIds);
+      if (action === "enable" || action === "on" || action === "add") {
+        const requested = tokens
+          .slice(1)
+          .map(normalizeModelId)
+          .filter((id): id is string => id !== null);
+        if (requested.length === 0) {
+          respond("用法：/ustc-models enable <模型 ID...>", "error");
+          return;
+        }
+        const choices = modelChoices();
+        const known = new Set(choices.map((choice) => choice.id));
+        const unknown = requested.filter((id) => !known.has(id));
+        if (unknown.length > 0) {
+          respond(`未知模型：${unknown.join("、")}。可用模型：${[...known].join("、")}`, "error");
+          return;
+        }
+        for (const id of requested) next.add(id);
+      } else if (action === "disable" || action === "off" || action === "remove") {
+        const requested = tokens
+          .slice(1)
+          .map(normalizeModelId)
+          .filter((id): id is string => id !== null);
+        if (requested.length === 0) {
+          respond("用法：/ustc-models disable <模型 ID...>", "error");
+          return;
+        }
+        for (const id of requested) next.delete(id);
+      } else if (action === "reset" || action === "clear" || action === "none") {
+        next.clear();
+      } else {
+        respond(
+          `未知参数：${action}。用法：/ustc-models [list | enable <id...> | disable <id...> | reset]`,
+          "error",
+        );
+        return;
+      }
+
+      const applied = await applyEnabledModelIds(ctx, next);
+      const saved = loadEnabledModelsConfig(getAgentDir()).enabledIds;
+      let message = `${modelStatusSummary(saved, modelChoices())}（已保存到 ${applied.path}）`;
+      if (applied.warning) message += `\n${applied.warning}`;
+      respond(message);
+    },
+  });
 
   pi.registerCommand("ustc-quota", {
     description: "查询中国科大词元计划额度与当前模型参考价（仅显示用量百分比）",
